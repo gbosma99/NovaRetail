@@ -124,6 +124,15 @@ CUSTOM_CSS = """
         margin-bottom: 10px;
         font-size: 15px;
     }
+    .insight-box.growth { border-left-color: #2f9e44; background-color: #f4faf6; }
+    .insight-box.warning { border-left-color: #e03131; background-color: #fdf5f5; }
+    .insight-box.strategy { border-left-color: #e2a13c; background-color: #fdf9f2; }
+    .insight-subheader {
+        font-size: 17px;
+        font-weight: 700;
+        margin-top: 18px;
+        margin-bottom: 8px;
+    }
 </style>
 """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
@@ -344,6 +353,64 @@ def section_title(title, subtitle=None):
         st.markdown(f'<div class="section-sub">{subtitle}</div>', unsafe_allow_html=True)
 
 
+def insight_box(text, kind="default"):
+    """Render a single insight statement, color-coded by category
+    (growth / warning / strategy) so the three requirement areas are
+    visually distinguishable at a glance."""
+    css_class = f"insight-box {kind}".strip()
+    st.markdown(f'<div class="{css_class}">{text}</div>', unsafe_allow_html=True)
+
+
+def compute_segment_trends(df: pd.DataFrame):
+    """
+    Compare each segment's first available month vs its most recent
+    available month (within the currently filtered data) on both revenue
+    and transaction volume. This is what turns a snapshot dashboard into
+    one that can flag *emerging* growth or *early* decline, rather than
+    only reporting current totals.
+
+    Returns
+    -------
+    trend_df : pd.DataFrame indexed by segment with columns:
+        revenue_first, revenue_last, revenue_change_pct,
+        txn_first, txn_last, txn_change_pct
+    has_multi_month : bool — False if the filtered data only spans one
+        month, in which case trend claims are not meaningful and the
+        caller should fall back to snapshot-only language.
+    """
+    months = df["TransactionDate"].dt.to_period("M")
+    unique_months = sorted(months.unique())
+    has_multi_month = len(unique_months) >= 2
+
+    if not has_multi_month:
+        return None, has_multi_month
+
+    first_month, last_month = unique_months[0], unique_months[-1]
+    tmp = df.assign(Month=months)
+
+    rev = tmp.groupby(["label", "Month"])["PurchaseAmount"].sum().unstack(fill_value=0)
+    txn = tmp.groupby(["label", "Month"])["TransactionID"].count().unstack(fill_value=0)
+
+    trend_df = pd.DataFrame(index=rev.index)
+    trend_df["revenue_first"] = rev.get(first_month, 0)
+    trend_df["revenue_last"] = rev.get(last_month, 0)
+    trend_df["txn_first"] = txn.get(first_month, 0)
+    trend_df["txn_last"] = txn.get(last_month, 0)
+
+    def pct_change(first, last):
+        if first > 0:
+            return (last - first) / first * 100
+        return float("inf") if last > 0 else 0.0
+
+    trend_df["revenue_change_pct"] = trend_df.apply(
+        lambda r: pct_change(r["revenue_first"], r["revenue_last"]), axis=1
+    )
+    trend_df["txn_change_pct"] = trend_df.apply(
+        lambda r: pct_change(r["txn_first"], r["txn_last"]), axis=1
+    )
+    return trend_df, has_multi_month
+
+
 # ---------------------------------------------------------------------------
 # LOAD DATA
 # ---------------------------------------------------------------------------
@@ -528,24 +595,37 @@ section_title("Trends & Customer Satisfaction")
 row3_col1, row3_col2 = st.columns(2)
 
 with row3_col1:
-    monthly = (
-        df.set_index("TransactionDate")
-        .resample("MS")["PurchaseAmount"]
+    # Segment-level (rather than aggregate) monthly revenue trend. Plotting
+    # each segment as its own line surfaces *emerging* growth or decline —
+    # e.g. a segment's line climbing month-over-month (growth signal) or
+    # dropping toward zero (early warning signal) — which a single blended
+    # revenue line cannot show.
+    monthly_segment = (
+        df.assign(Month=df["TransactionDate"].dt.to_period("M").dt.to_timestamp())
+        .groupby(["Month", "label"])["PurchaseAmount"]
         .sum()
         .reset_index()
     )
-    monthly["Month"] = monthly["TransactionDate"].dt.strftime("%b %Y")
+    monthly_segment["MonthLabel"] = monthly_segment["Month"].dt.strftime("%b %Y")
     fig = px.line(
-        monthly,
-        x="Month",
+        monthly_segment,
+        x="MonthLabel",
         y="PurchaseAmount",
-        title="Monthly Revenue Trend",
+        color="label",
         markers=True,
-        labels={"PurchaseAmount": "Revenue ($)"},
+        title="Segment Revenue Trend by Month",
+        labels={"PurchaseAmount": "Revenue ($)", "MonthLabel": "Month", "label": "Segment"},
+        color_discrete_sequence=COLOR_SEQUENCE,
     )
-    fig.update_traces(line_color="#2c5282")
-    fig.update_layout(title_x=0.02)
+    fig.update_layout(title_x=0.02, legend_title_text="Segment")
     st.plotly_chart(fig, use_container_width=True)
+    if monthly_segment["Month"].nunique() < 3:
+        st.caption(
+            "⚠️ Limited date range in the current data/filters — trend direction is "
+            "indicative, not yet statistically robust. More months of data will "
+            "sharpen this signal."
+        )
+
 
 with row3_col2:
     fig = px.histogram(
@@ -650,7 +730,10 @@ st.dataframe(
 # ---------------------------------------------------------------------------
 # KEY BUSINESS INSIGHTS (auto-generated)
 # ---------------------------------------------------------------------------
-section_title("Key Business Insights", "Automatically generated executive recommendations")
+section_title(
+    "Key Business Insights",
+    "Automatically generated, data-driven recommendations for commercial and marketing decision-making",
+)
 
 seg_totals = df.groupby("label")["PurchaseAmount"].sum().sort_values(ascending=False)
 seg_satisfaction = df.groupby("label")["CustomerSatisfaction"].mean()
@@ -670,34 +753,157 @@ decline_share = (
     (df["label"] == "Decline").sum() / len(df) * 100 if "Decline" in df["label"].values else 0
 )
 
-insights = [
-    f"**Highest revenue segment:** '{highest_segment}' generated the most revenue "
-    f"(${seg_totals.iloc[0]:,.0f}), making it the primary segment to protect and upsell.",
-    f"**Lowest revenue segment:** '{lowest_segment}' contributed the least "
-    f"(${seg_totals.iloc[-1]:,.0f}); consider whether it warrants continued investment.",
-    f"**Best-performing region:** {best_region} leads in revenue "
-    f"(${region_totals.iloc[0]:,.0f}) and is a strong candidate for expanded marketing spend.",
-    f"**Lowest-performing region:** {worst_region} trails all regions "
-    f"(${region_totals.iloc[-1]:,.0f}); investigate local demand or channel presence.",
-    f"**Most profitable product category:** '{top_category}' is the top revenue driver "
-    f"(${cat_totals.iloc[0]:,.0f}) and deserves prioritized inventory and marketing investment.",
-    f"**Lowest satisfaction segment:** '{lowest_satisfaction_segment}' reports the weakest "
-    f"average satisfaction ({seg_satisfaction.min():.2f}/5), signaling a retention risk.",
-    f"**Strongest retail channel:** {strongest_channel} drives the most revenue "
-    f"(${channel_totals.iloc[0]:,.0f}); ensure operational capacity matches this demand.",
-    f"**Marketing opportunity:** Cross-promote '{top_category}' to customers in "
-    f"'{lowest_segment}' segment to lift their average spend toward higher-performing segments.",
-    f"**Customer retention opportunity:** Launch a satisfaction-recovery program targeted at the "
-    f"'{lowest_satisfaction_segment}' segment before they migrate to 'Decline'.",
-    f"**Segment at greatest risk:** 'Decline' customers currently represent "
-    f"{decline_share:.1f}% of transactions in the current view; proactive win-back offers are recommended.",
-    f"**Executive recommendation:** Concentrate retention budget on '{highest_segment}' and "
-    f"'{lowest_satisfaction_segment}' simultaneously — protect the most valuable segment while "
-    f"addressing the segment most likely to churn next.",
-]
+trend_df, has_multi_month = compute_segment_trends(df)
 
-for insight in insights:
-    st.markdown(f'<div class="insight-box">{insight}</div>', unsafe_allow_html=True)
+# ============================================================
+# 1) GROWTH OPPORTUNITIES — potential/emerging growth within
+#    the existing customer base.
+# ============================================================
+st.markdown('<div class="insight-subheader">📈 Growth Opportunities</div>', unsafe_allow_html=True)
+
+insight_box(
+    f"**Segment to expand:** '{highest_segment}' is already the top revenue segment "
+    f"(${seg_totals.iloc[0]:,.0f}); its customers are the best-fit audience for upsell and "
+    f"loyalty offers because they've already demonstrated high spend intent.",
+    "growth",
+)
+insight_box(
+    f"**Category to invest in:** '{top_category}' is the strongest revenue driver "
+    f"(${cat_totals.iloc[0]:,.0f}). Expanding inventory, promotion, and cross-sell of this "
+    f"category to other segments/regions is the clearest near-term revenue lever.",
+    "growth",
+)
+insight_box(
+    f"**Geographic expansion:** {best_region} outperforms all other regions "
+    f"(${region_totals.iloc[0]:,.0f}) — a strong candidate for increased marketing spend "
+    f"and potential replication of what's working there in other regions.",
+    "growth",
+)
+
+if has_multi_month:
+    emerging = trend_df[trend_df["revenue_change_pct"] > 0].sort_values(
+        "revenue_change_pct", ascending=False
+    )
+    if not emerging.empty:
+        top_emerging = emerging.index[0]
+        change = emerging.iloc[0]["revenue_change_pct"]
+        change_text = "a new revenue stream (0 → active)" if change == float("inf") else f"+{change:.0f}%"
+        insight_box(
+            f"**Emerging trend:** '{top_emerging}' segment revenue moved {change_text} between "
+            f"the earliest and most recent month in view — an early sign of momentum worth "
+            f"reinforcing with timely, targeted offers.",
+            "growth",
+        )
+    else:
+        insight_box(
+            "**Emerging trend:** no segment shows month-over-month revenue growth in the "
+            "current selection — treat category/region-level opportunities above as the "
+            "primary growth levers until a positive trend emerges.",
+            "growth",
+        )
+else:
+    insight_box(
+        "**Emerging trend:** the current filters span only one month, so month-over-month "
+        "growth cannot be computed yet. Widen the Transaction Date Range filter to reveal "
+        "trend-based (rather than snapshot-based) growth signals.",
+        "growth",
+    )
+
+# ============================================================
+# 2) EARLY WARNING SIGNALS — detection of decline or reduced
+#    engagement before it shows up in headline revenue.
+# ============================================================
+st.markdown('<div class="insight-subheader">⚠️ Early Warning Signals</div>', unsafe_allow_html=True)
+
+insight_box(
+    f"**Weakest segment today:** '{lowest_segment}' contributes the least revenue "
+    f"(${seg_totals.iloc[-1]:,.0f}) of all segments in the current view.",
+    "warning",
+)
+insight_box(
+    f"**Satisfaction risk:** '{lowest_satisfaction_segment}' reports the lowest average "
+    f"satisfaction ({seg_satisfaction.min():.2f}/5) — satisfaction typically drops before "
+    f"revenue does, making this the earliest warning signal available in the data.",
+    "warning",
+)
+insight_box(
+    f"**Segment at greatest risk:** 'Decline' customers represent {decline_share:.1f}% of "
+    f"transactions in the current view; without intervention, this share is likely to grow.",
+    "warning",
+)
+insight_box(
+    f"**Region needing attention:** {worst_region} underperforms every other region "
+    f"(${region_totals.iloc[-1]:,.0f}) — worth investigating whether this reflects reduced "
+    f"local engagement or a channel/assortment gap.",
+    "warning",
+)
+
+if has_multi_month:
+    declining = trend_df[trend_df["revenue_change_pct"] < 0].sort_values("revenue_change_pct")
+    dropped_out = trend_df[(trend_df["txn_last"] == 0) & (trend_df["txn_first"] > 0)]
+
+    if not dropped_out.empty:
+        vanished = ", ".join(dropped_out.index.tolist())
+        insight_box(
+            f"**Engagement drop-off:** the '{vanished}' segment(s) recorded transactions in "
+            f"the earliest month but **zero transactions in the most recent month** — a "
+            f"stronger early-warning signal than a revenue decline alone, since it suggests "
+            f"these customers have stopped engaging entirely.",
+            "warning",
+        )
+    elif not declining.empty:
+        worst_trend_segment = declining.index[0]
+        change = declining.iloc[0]["revenue_change_pct"]
+        insight_box(
+            f"**Declining trend:** '{worst_trend_segment}' segment revenue fell {change:.0f}% "
+            f"between the earliest and most recent month in view — an emerging decline signal "
+            f"worth acting on before it fully materializes in headline revenue.",
+            "warning",
+        )
+    else:
+        insight_box(
+            "**Declining trend:** no segment shows a month-over-month revenue decline in the "
+            "current selection — early-warning monitoring should continue as new data arrives.",
+            "warning",
+        )
+else:
+    insight_box(
+        "**Declining trend:** the current filters span only one month, so early decline "
+        "cannot yet be distinguished from a low-but-stable segment. Widen the Transaction "
+        "Date Range filter to enable trend-based early-warning detection.",
+        "warning",
+    )
+
+# ============================================================
+# 3) STRATEGIC RECOMMENDATIONS — data-driven actions for
+#    commercial and marketing initiatives.
+# ============================================================
+st.markdown('<div class="insight-subheader">🎯 Strategic Recommendations</div>', unsafe_allow_html=True)
+
+insight_box(
+    f"**Marketing action:** cross-promote '{top_category}' — the top revenue category — to "
+    f"customers in the '{lowest_segment}' segment to lift their average spend toward "
+    f"higher-performing segments.",
+    "strategy",
+)
+insight_box(
+    f"**Retention action:** launch a satisfaction-recovery program targeted at the "
+    f"'{lowest_satisfaction_segment}' segment before they migrate into 'Decline'.",
+    "strategy",
+)
+insight_box(
+    f"**Channel action:** {strongest_channel} drives the most revenue "
+    f"(${channel_totals.iloc[0]:,.0f}); ensure staffing, fulfillment, and marketing capacity "
+    f"scale with this channel's demand rather than being split evenly by default.",
+    "strategy",
+)
+insight_box(
+    f"**Executive recommendation:** concentrate retention budget on '{highest_segment}' and "
+    f"'{lowest_satisfaction_segment}' simultaneously — protect the most valuable segment while "
+    f"addressing the segment most likely to churn next. This pairs the clearest growth "
+    f"opportunity with the clearest warning sign into a single, prioritized action.",
+    "strategy",
+)
 
 # ---------------------------------------------------------------------------
 # DATA QUALITY REPORT
